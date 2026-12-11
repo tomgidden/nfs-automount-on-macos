@@ -3,19 +3,10 @@
 # IMPORTANT: This script needs to be `chmod +x` for it to be recognised
 #            as a script rather than a plain automounter map file.
 
-# The list of NFS shares allowed to be automounted:
-EXPORTS=(
-  projects
-  pictures
-  video
-  music
-  home
-)
+set -eu  # fail on errors and unset variables
 
 # The IP address and the NFS server path
 PREFIX="192.168.0.100:/mnt/myraid"
-
-# Options for NFS mounting; these defaults works for me, using TrueNAS 25.04:
 
 # macOS Golden Gate seems really unstable with unreliable networks and NFS4.x
 # with write delegations, leading to crashes, freezes, etc.; and that's not the
@@ -29,25 +20,49 @@ PREFIX="192.168.0.100:/mnt/myraid"
 # manual mounts too, such as Finder Cmd-K (Connect to Server…).
 OPTS=""
 
+# The list of NFS shares allowed to be automounted:
+typeset -A EXPORTS
+EXPORTS=(
+  projects   "$PREFIX/projects          $OPTS"
+  pictures   "$PREFIX/pictures          $OPTS"
+  video      "$PREFIX/video             $OPTS"
+  music      "$PREFIX/music             $OPTS"
+  home       "$PREFIX/home              $OPTS"
+)
+
+
 if [[ $# -lt 1 ]]; then
   # When no param is passed, `auto_nfs` should return a list of possible shares
   # to mount; I'm not sure how this interacts with `-nobrowse` in `/etc/auto_master`
-  for f in $EXPORTS; do
-    echo $f
-  done
+#for f in $EXPORTS; do
+#  echo $f
+#done
 
 else
   # When called with one param, it's the name of the NFS share that's being
   # requested, so generate a automounter map line.
   KEY="$1"
+  if [[ " ${(k)EXPORTS} " == *" $KEY "* ]]; then
+    # Extract the remote path and options for the requested share
+    REMOTE_OPTS="${EXPORTS[$KEY]}"
+    REMOTE="$REMOTE_OPTS"
+    OPTS=""
 
-  # For current macOS (Golden Gate) the actual path for `/nfs` is `/System/Volumes/Data/nfs`,
-  # and the map line is defined relative to `/System/Volumes/Data/nfs/$KEY`.  So, a "mount
-  # point" of `/` indicates to mount the share exactly at `/System/Volumes/Data/nfs/$KEY`
+    setopt extendedglob
+    if [[ $REMOTE_OPTS == (#b)((\\?|[^\\[:space:]])##)[[:space:]]##(*) ]]; then
+      REMOTE=$match[1]
+      OPTS=$match[3]
+    fi
+  fi
 
-  # If $KEY is in our list of exports, then allow it
-  if [[ " ${EXPORTS[@]} " == *" $KEY "* ]]; then
+  # For current macOS (Golden Gate) the actual path for `/nfs`
+  # is `/System/Volumes/Data/nfs`, and the map line is defined relative
+  # to `/System/Volumes/Data/nfs/$KEY`.  So, a "mount point" of `/` indicates
+  # to mount the share exactly at `/System/Volumes/Data/nfs/$KEY`
+
+  # If it's a valid remote...
+  if [[ -n $REMOTE ]]; then
       # Output "/  -fstype=nfs,resvport,rw,…   192.168.0.100:/mnt/myraid/$KEY"
-      echo "/\t$OPTS\t$PREFIX/$KEY"
+      echo "/\t$OPTS\t$REMOTE"
   fi
 fi
