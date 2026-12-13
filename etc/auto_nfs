@@ -4,6 +4,7 @@
 #            as a script rather than a plain automounter map file.
 
 set -eu  # fail on errors and unset variables
+emulate -L zsh
 
 # The IP address and the NFS server path
 PREFIX="192.168.0.100:/mnt/myraid"
@@ -13,56 +14,92 @@ PREFIX="192.168.0.100:/mnt/myraid"
 # end of it.
 #OPTS="-fstype=nfs,vers=4.2,nfc,nolocallocks,rw,soft,intr,resvport,actimeo=1"
 
-# So, I've gone back to NFSv3 instead.
+# So, I went back to NFSv3 instead.
 #OPTS="-fstype=nfs,vers=3,soft,intr,rw,nolocallocks,nfc,resvport,actimeo=30"
 
 # However, it's better to add these to nfs.conf so they'll be defaults for
 # manual mounts too, such as Finder Cmd-K (Connect to Server…).
 OPTS=""
 
-# The list of NFS shares allowed to be automounted:
-typeset -A EXPORTS
+# The map of NFS shares allowed to be automounted, with the key (the local
+# mountpoint under the automounter's root, eg. `/nfs/$KEY`) mapping to a string
+# containing the remote path, and then mount options.
+typeset -A EXPORTS=()
 EXPORTS=(
-  projects   "$PREFIX/projects          $OPTS"
-  pictures   "$PREFIX/pictures          $OPTS"
-  video      "$PREFIX/video             $OPTS"
-  music      "$PREFIX/music             $OPTS"
-  home       "$PREFIX/home              $OPTS"
+  projects          "$PREFIX/projects          $OPTS"
+  pictures          "$PREFIX/pictures          $OPTS"
+  music             "$PREFIX/music             $OPTS"
+  video             "$PREFIX/video             $OPTS"
+  home              "$PREFIX/home              $OPTS"
 )
-
 
 if [[ $# -lt 1 ]]; then
   # When no param is passed, `auto_nfs` should return a list of possible shares
   # to mount; I'm not sure how this interacts with `-nobrowse` in `/etc/auto_master`
-#for f in $EXPORTS; do
-#  echo $f
-#done
+#  for f in ${(k)EXPORTS}; do
+#    [[ $f == */* ]] || echo $f
+#  done
+  :
 
 else
-  # When called with one param, it's the name of the NFS share that's being
-  # requested, so generate a automounter map line.
+  # When called with one param, it's the name of the top-level directory being
+  # looked up under /nfs, so generate an automounter map entry for it.
+  # automountd only ever looks up the first path component, so child keys
+  # (containing `/`) are never valid lookups by themselves.
   KEY="$1"
-  if [[ " ${(k)EXPORTS} " == *" $KEY "* ]]; then
-    # Extract the remote path and options for the requested share
-    REMOTE_OPTS="${EXPORTS[$KEY]}"
-    REMOTE="$REMOTE_OPTS"
-    OPTS=""
+  [[ $KEY == */* ]] && exit 0        # skip child mounts
+  (( ${+EXPORTS[$KEY]} )) || exit 0  # skip unknown keys
 
-    setopt extendedglob
-    if [[ $REMOTE_OPTS == (#b)((\\?|[^\\[:space:]])##)[[:space:]]##(*) ]]; then
-      REMOTE=$match[1]
-      OPTS=$match[3]
-    fi
-  fi
+  # The entry is a multi-mount: the share itself at offset `/`, plus every
+  # descendant key (`$KEY/...`) at offset `/...`.  automountd mounts `/` on
+  # first access and places autofs triggers at the other offsets, so each
+  # child is only mounted when it's actually accessed.
+  #
+  #    (o) sorts the keys in ascending order;
+  #    (M) filters the keys matching the pattern;
+  #    (k) gets all keys of the associative array;
+  #    :#  filters the keys matching the pattern (ie. `${name:#pattern}`)
+  #    (b) quotes pattern characters
+  #
+  # So, we get the keys of EXPORTS, filter them using `$KEY/*` (with $KEY quoted)
+  # and then sort them in ascending order; for, say, key "level1" it'll match
+  # "level1", "level1/subdir1", "level1/subdir2", etc.
+  keys=( $KEY ${(o)${(M)${(k)EXPORTS}:#${(b)KEY}/*}} )
+
+  # Build the list of mount lines
+  entries=()
 
   # For current macOS (Golden Gate) the actual path for `/nfs`
   # is `/System/Volumes/Data/nfs`, and the map line is defined relative
-  # to `/System/Volumes/Data/nfs/$KEY`.  So, a "mount point" of `/` indicates
-  # to mount the share exactly at `/System/Volumes/Data/nfs/$KEY`
+  # to `/System/Volumes/Data/nfs/$KEY`, such that `/` corresponds to `$KEY`'s
+  # mount, and `/foo` => `/System/Volumes/Data/nfs/$KEY/foo`
+  setopt extendedglob
+  for k in $keys; do
+    REMOTE_OPTS=${EXPORTS[$k]}
+    # We could just use a word split of `parts=( ${=EXPORTS[$k]} )` but this
+    # should be more robust for paths and opts containing escaped spaces.
+    if [[ $REMOTE_OPTS == (#b)((\\?|[^\\[:space:]])##)[[:space:]]##(*) ]]; then
+      REMOTE=$match[1]
+      OPTS=$match[3]
 
-  # If it's a valid remote...
-  if [[ -n $REMOTE ]]; then
-      # Output "/  -fstype=nfs,resvport,rw,…   192.168.0.100:/mnt/myraid/$KEY"
-      echo "/\t$OPTS\t$REMOTE"
-  fi
+      # If it's the top-level key itself…
+      if [[ $k == $KEY ]]; then
+        # the offset is `/`
+        offset=/
+      else
+        # otherwise, it's the relative path under the top-level key
+        # so use ${str#prefix} to remove the key, using (b) to quote any
+        # special characters in the key.
+        offset="/${k#${(b)KEY}/}"
+      fi
+
+      entries+=( "$offset\t${parts[2]}\t${parts[1]}" )
+    fi
+  done
+
+  # For current macOS, an executable map must print the whole entry on ONE line,
+  # so offsets are space-separated; use (j: :) to join the entries array with spaces.
+  #
+  # eg. "/  -fstype=nfs,…  host:/mnt/raid1/services  /media  -fstype=nfs,…  host:/mnt/raid1/services/media"
+  echo "${(j: \n:)entries}"
 fi
